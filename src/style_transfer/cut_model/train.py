@@ -38,7 +38,7 @@ def init_distributed_mode():
 if __name__ == '__main__':
     opt = TrainOptions().parse()   # get training options
     
-    # --- DDP Initialization ---
+    # --- 1. DDP Initialization ---
     is_distributed, gpu_id, rank, world_size = init_distributed_mode()
     
     # Override gpu_ids based on DDP environment
@@ -57,11 +57,11 @@ if __name__ == '__main__':
             config=vars(opt)
         )
 
-    # --- Dataset Creation ---
-    dataset = create_dataset(opt)
+    # --- 2. Dataset Creation ---
+    dataset = create_dataset(opt)  # Your custom create_dataset must now support DistributedSampler
     dataset_size = len(dataset)    # get the number of images in the dataset.
 
-    # --- Model Creation ---
+    # --- 3. Model Creation ---
     model = create_model(opt)      # create a model given opt.model and other options
     if rank == 0:
         print('The number of training images = %d' % dataset_size)
@@ -84,7 +84,7 @@ if __name__ == '__main__':
         if rank == 0:
             visualizer.reset()
 
-        # IMPORTANT: Set epoch for distributed sampler to ensure shuffling works across epochs
+        # Important: Set epoch for distributed sampler to ensure shuffling works across epochs
         dataset.set_epoch(epoch)
         
         for i, data in enumerate(dataset):
@@ -104,7 +104,7 @@ if __name__ == '__main__':
             if epoch == opt.epoch_count and i == 0:
                 model.data_dependent_initialize(data)
                 model.setup(opt)               
-                model.parallelize() # will be redefined in BaseModel
+                model.parallelize() # We will redefine this in BaseModel
 
             model.set_input(data) 
             model.optimize_parameters()
@@ -161,13 +161,13 @@ if __name__ == '__main__':
                     torch.distributed.barrier()
 
 
-        # In the end of each epoch
+        # Na konci každej epochy:
         if epoch % opt.save_epoch_freq == 0:
-            # Logging, only rank 0
+            # 1. Ukladá výhradne rank 0
             if int(os.environ.get("RANK", 0)) == 0:
                 print(f'saving the model at the end of epoch {epoch}, iters {total_iters}')
                 
-                # Saving via real underlying models (for saving clean weights)
+                # Uloženie cez reálne underlying modely (obíde DDP obal, aby sa uložili čisté váhy)
                 for name in model.model_names:
                     net = getattr(model, 'net' + name)
                     if isinstance(net, torch.nn.parallel.DistributedDataParallel):
@@ -176,7 +176,7 @@ if __name__ == '__main__':
                     save_path = os.path.join(model.save_dir, save_filename)
                     torch.save(net.state_dict(), save_path)
                     
-                # Saving latest
+                # Uložíme aj 'latest' pre istotu
                 for name in model.model_names:
                     net = getattr(model, 'net' + name)
                     if isinstance(net, torch.nn.parallel.DistributedDataParallel):
@@ -186,7 +186,6 @@ if __name__ == '__main__':
                     torch.save(net.state_dict(), save_path)
 
             # 2. Bezpečné počkanie pre ostatné karty bez deadlocku:
-            # Save waiting, to not cause deadlock
             if torch.distributed.is_initialized():
                 torch.distributed.barrier()
 

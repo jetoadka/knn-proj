@@ -564,17 +564,18 @@ class PatchSampleF(nn.Module):
             if num_patches > 0:
                 if patch_ids is not None:
                     patch_id = patch_ids[feat_id]
-                    # ADD: Crop indexs exactly on max allowed size of tensor, to not to cause "out of bounds" error
+                    # TVRDÁ POISTKA: Zabráni akémukoľvek 'out of bounds' erroru
+                    # orezaním indexov presne na maximálnu povolenú veľkosť aktuálneho tenzora.
                     patch_id = torch.clamp(patch_id, min=0, max=max_patches - 1)
                 else:
                     num_samples = min(num_patches, max_patches)
-                    # ADD: 2D indexs generation for save DataParallel
+                    # Generovanie 2D indexov pre bezpečný DataParallel
                     patch_id = torch.stack([torch.randperm(max_patches, device=feat.device)[:num_samples] for _ in range(B)], dim=0)
                 
-                # Index aplication save using tourch.gather
+                # Aplikovanie indexov bezpečne pomocou torch.gather
                 patch_id_expanded = patch_id.unsqueeze(-1).expand(-1, -1, feat_reshape.shape[-1])
                 x_sample = torch.gather(feat_reshape, 1, patch_id_expanded)
-                x_sample = x_sample.flatten(0, 1) # For NCE loss [B * num_samples, C]
+                x_sample = x_sample.flatten(0, 1) # Sploštenie na [B * num_samples, C] pre NCE loss
                 
             else:
                 x_sample = feat_reshape
@@ -704,27 +705,28 @@ class ContentEncoder(nn.Module):
 class AdaptiveInstanceNorm2d(nn.Module):
     def __init__(self, num_features, style_dim=256):
         super().__init__()
-        # Norm does not have affine parametrs (will be added by style)
+        # Samotný norm nemá affine parametre (tie dodá štýl)
         self.norm = nn.InstanceNorm2d(num_features, affine=False)
         
-        # Linear layer, which will compute gamma and beta from vector style
+        # Lineárna vrstva, ktorá z vektora štýlu vypočíta gammu a betu
         self.fc = nn.Linear(style_dim, num_features * 2)
         
-        # For stable training: Inicialiaze with gamma=1 and beta=0, so in the start AdaIN is not working
+        # Trik pre stabilný začiatok trénovania: 
+        # Inicializujeme to tak, aby AdaIN na začiatku nerobil nič (gamma=1, beta=0)
         self.fc.weight.data.fill_(0.0)
         self.fc.bias.data[:num_features] = 1.0
         self.fc.bias.data[num_features:] = 0.0
 
     def forward(self, x, style):
-        # Compute parameters from style
+        # Vypočítame parametre zo štýlu
         style_params = self.fc(style)
         gamma, beta = style_params.chunk(2, dim=1)
         
-        # Change representaion [Batch, Channels, 1, 1]
+        # Zmeníme tvar, aby sedel s dimenziami obrázka [Batch, Channels, 1, 1]
         gamma = gamma.view(gamma.shape[0], -1, 1, 1)
         beta = beta.view(beta.shape[0], -1, 1, 1)
         
-        # Aplicate normalization and modul with style
+        # Aplikujeme normalizáciu a modulujeme ju štýlom!
         x_norm = self.norm(x)
         return gamma * x_norm + beta
 
@@ -750,7 +752,7 @@ class AdaINResBlock(nn.Module):
     def forward(self, x, style):
         out = self.pad1(x)
         out = self.conv1(out)
-        out = self.adain1(out, style) # AdaIN replaces norm
+        out = self.adain1(out, style) # AdaIN nahradzuje bežný norm!
         out = self.relu(out)
         
         out = self.pad2(out)
@@ -765,18 +767,18 @@ class Decoder_all(nn.Module):
         super(Decoder_all, self).__init__()
         self.nz = nz
         
-        # AdaIN residual blocks (bottleneck)
+        # 1. AdaIN reziduálne bloky (bottleneck)
         self.n_res = n_res
         for i in range(n_res):
             setattr(self, f'res_block_{i}', AdaINResBlock(dim, style_dim=nz, padding_type=pad_type))
             
         self.n_upsample = n_upsample
-        # Upsampling blocks with added AdaIN for texture
+        # 2. Upsampling bloky S PRIDANÝM AdaIN PRE TEXTÚRU
         for i in range(n_upsample):
             upsample = Upsample2(scale_factor=2)
-            # Convolution without norm and activation
+            # Konvolúcia bez normu a aktivácie (tie pridáme samostatne)
             conv = Conv2dBlock(dim, dim // 2, 5, 1, 2, norm='none', activation='none', pad_type='reflect')
-            # One more AdaIn in upsampling, for texture
+            # Extra AdaIN v upsamplingu - TOTO TI ZARUČÍ PRENOS TEXTÚRY!
             adain = AdaptiveInstanceNorm2d(dim // 2, style_dim=nz)
             relu = nn.ReLU(True)
             
@@ -784,20 +786,20 @@ class Decoder_all(nn.Module):
             setattr(self, f'up_block_{i}', block)
             dim //= 2
             
-        # Final convolution
+        # 3. Finálna konvolúcia
         self.last_conv = Conv2dBlock(dim, output_dim, 7, 1, 3, norm='none', activation='tanh', pad_type='reflect')
 
     def forward(self, x, y=None):
         out = x
         
-        # Style (y) through AdaIN layers
+        # Ak máme štýl (y), preženieme ho cez AdaIN vrstvy
         if y is not None:
-            # Passage through AdaIN ResBlocks
+            # Priechod cez AdaIN ResBloky
             for i in range(self.n_res):
                 res_block = getattr(self, f'res_block_{i}')
                 out = res_block(out, y)
                 
-            # Passage through upsampling blocks with texture modulation
+            # Priechod cez zväčšovacie bloky s moduláciou textúry
             for i in range(self.n_upsample):
                 up, conv, adain, relu = getattr(self, f'up_block_{i}')
                 out = up(out)
@@ -805,7 +807,7 @@ class Decoder_all(nn.Module):
                 out = adain(out, y)
                 out = relu(out)
         else:
-            # Failsafe, if model calls decoder without style
+            # Failsafe, ak by model volal decoder bez štýlu (nemalo by sa stať)
             raise ValueError("Decoder_all vyžaduje štýlový vektor 'y' pre AdaIN!")
             
         out = self.last_conv(out)

@@ -15,6 +15,7 @@ class VGGLoss(nn.Module):
         self.slice2 = torch.nn.Sequential()
         self.slice3 = torch.nn.Sequential()
         self.slice4 = torch.nn.Sequential()
+        self.slice5 = torch.nn.Sequential()
 
         for x in range(4):
             self.slice1.add_module(str(x), vgg[x])
@@ -24,10 +25,14 @@ class VGGLoss(nn.Module):
             self.slice3.add_module(str(x), vgg[x])
         for x in range(16, 23):
             self.slice4.add_module(str(x), vgg[x])
+        for x in range(23, 30):
+            self.slice5.add_module(str(x), vgg[x])
 
         # Freeze weights (acts as a fixed feature extractor, no gradients computed)
         for param in self.parameters():
             param.requires_grad = False
+
+        self.weights = [1.0, 1.0, 1.0, 1.0, 1.0]  # Weights for each layer's contribution to the style loss
 
     def forward(self, fake, target):
         # Map GAN image range [-1, 1] to [0, 1] before ImageNet normalization
@@ -43,23 +48,28 @@ class VGGLoss(nn.Module):
 
         fake = (fake - mean) / std
         target = (target - mean) / std
+        loss = 0.0
 
-        # Extract features across layers and accumulate style loss
+        # Extract features across layers and accumulate style loss with weights
         h_fake = self.slice1(fake)
         h_target = self.slice1(target)
-        loss = self._gram_loss(h_fake, h_target)
+        loss += self.weights[0] * self._gram_loss(h_fake, h_target)
 
         h_fake = self.slice2(h_fake)
         h_target = self.slice2(h_target)
-        loss += self._gram_loss(h_fake, h_target)
+        loss += self.weights[1] * self._gram_loss(h_fake, h_target)
 
         h_fake = self.slice3(h_fake)
         h_target = self.slice3(h_target)
-        loss += self._gram_loss(h_fake, h_target)
+        loss += self.weights[2] * self._gram_loss(h_fake, h_target)
 
         h_fake = self.slice4(h_fake)
         h_target = self.slice4(h_target)
-        loss += self._gram_loss(h_fake, h_target)
+        loss += self.weights[3] * self._gram_loss(h_fake, h_target)
+
+        h_fake = self.slice5(h_fake)
+        h_target = self.slice5(h_target)
+        loss += self.weights[4] * self._gram_loss(h_fake, h_target)
 
         return loss
 

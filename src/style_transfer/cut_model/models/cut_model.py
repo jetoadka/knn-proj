@@ -6,6 +6,7 @@ from .patchnce import PatchNCELoss
 import util.util as util
 import itertools
 from .vgg_loss import VGGLoss
+from .id_loss import IDLoss
 
 
 class CUTModel(BaseModel):
@@ -27,7 +28,7 @@ class CUTModel(BaseModel):
                             type=util.str2bool, nargs='?', const=True, default=False,
                             help="Enforce flip-equivariance as additional regularization. It's used by FastCUT, but not CUT")
         
-        # ADD: Parameter for size of the style vector
+        # ADD: Argument for the size of the latent style vector
         parser.add_argument('--nz', type=int, default=256, help='size of the latent style vector')
 
         parser.set_defaults(pool_size=0)  # no image pooling
@@ -49,7 +50,7 @@ class CUTModel(BaseModel):
     def __init__(self, opt):
         BaseModel.__init__(self, opt)
 
-        self.loss_names = ['G_GAN', 'D_real', 'D_fake', 'G', 'NCE', 'G_VGG', 'G_color']
+        self.loss_names = ['G_GAN', 'D_real', 'D_fake', 'G', 'NCE', 'G_VGG', 'G_color', 'G_ID']
         self.visual_names = ['real_A', 'fake_B', 'real_B']
         self.nce_layers = [int(i) for i in self.opt.nce_layers.split(',')]
 
@@ -57,16 +58,16 @@ class CUTModel(BaseModel):
             self.loss_names += ['NCE_Y']
             self.visual_names += ['idt_B']
 
-        # NOVÉ: Pridaný Enkodér 'E' do zoznamu modelov
+        # ADD: Style Encoder 'E' to the list of models
         if self.isTrain:
             self.model_names = ['G', 'F', 'D', 'E']
         else:  # during test time, load G and E
             self.model_names = ['G', 'E']
 
-        # Generator
+        # 1. Standard Generator (no longer requires doubled channels)
         self.netG = networks.define_G(opt.input_nc, opt.output_nc, opt.ngf, opt.netG, opt.normG, not opt.no_dropout, opt.init_type, opt.init_gain, opt.no_antialias, opt.no_antialias_up, self.gpu_ids, opt)
         
-        # ADD: Initiliazation of Style Encoder
+        # 2. ADD: Style Encoder initialization
         self.netE = networks.init_net(networks.E_adaIN(opt.input_nc, output_nc=opt.nz), opt.init_type, opt.init_gain, self.gpu_ids)
 
         self.netF = networks.define_F(opt.input_nc, opt.netF, opt.normG, not opt.no_dropout, opt.init_type, opt.init_gain, opt.no_antialias, self.gpu_ids, opt)
@@ -77,13 +78,14 @@ class CUTModel(BaseModel):
             self.criterionVGG = VGGLoss().to(self.device)
             self.criterionGAN = networks.GANLoss(opt.gan_mode).to(self.device)
             self.criterionNCE = []
+            self.criterionID = IDLoss(self.device)
 
             for nce_layer in self.nce_layers:
                 self.criterionNCE.append(PatchNCELoss(opt).to(self.device))
 
             self.criterionIdt = torch.nn.L1Loss().to(self.device)
             
-            # ADD: Optimizer trains Generator and Style Encoder together
+            # ADD: Optimizer training both the Generator and the Style Encoder
             self.optimizer_G = torch.optim.Adam(itertools.chain(self.netG.parameters(), self.netE.parameters()), lr=opt.lr, betas=(opt.beta1, opt.beta2)) 
             self.optimizer_D = torch.optim.Adam(self.netD.parameters(), lr=opt.lr, betas=(opt.beta1, opt.beta2))
             self.optimizers.append(self.optimizer_G)
@@ -132,19 +134,16 @@ class CUTModel(BaseModel):
         self.image_paths = input['A_paths' if AtoB else 'B_paths']
 
     def forward(self):
-        # ADD: 1D style vecor extraction from reference image
+        # 1. Extract style code from real_B using the Style Encoder
         self.style_code = self.netE(self.real_B)
         
         if self.opt.nce_idt:
-            # ADD: United inputs to one pass
             combined_input = torch.cat([self.real_A, self.real_B], dim=0)
             combined_style = torch.cat([self.style_code, self.style_code], dim=0)
             combined_out = self.netG(combined_input, style=combined_style)
             
-            # ADD: Divide input back on fake_B and idt_B
             self.fake_B, self.idt_B = combined_out.chunk(2, dim=0)
         else:
-            # ADD:Image generation (A + style B)
             self.fake_B = self.netG(self.real_A, style=self.style_code)
 
     def compute_D_loss(self):
@@ -178,24 +177,25 @@ class CUTModel(BaseModel):
         else:
             loss_NCE_both = self.loss_NCE
 
-        self.loss_G_VGG = self.criterionVGG(self.fake_B, self.real_B) * 100.0
+        self.loss_G_VGG = self.criterionVGG(self.fake_B, self.real_B) * 2000.0
 
         mean_fake = self.fake_B.mean(dim=[2, 3])
         mean_real = self.real_B.mean(dim=[2, 3])
         
         self.loss_G_color = torch.nn.functional.mse_loss(mean_fake, mean_real) * 1.0
 
-        self.loss_G = self.loss_G_GAN + loss_NCE_both + self.loss_G_VGG + self.loss_G_color
+        self.loss_G_ID = self.criterionID(self.real_A, self.fake_B) * 1.0
+
+        self.loss_G = self.loss_G_GAN + self.loss_NCE + self.loss_G_VGG + self.loss_G_color + self.loss_G_ID
         return self.loss_G
 
     def calculate_NCE_loss(self, src, tgt):
         n_layers = len(self.nce_layers)
         
-        # ADD: Unite src and tgt into one through netG
+        # src and tgt are concatenated along the batch dimension to process them together
         combined_input = torch.cat([tgt, src], dim=0)
         combined_feats = self.netG(combined_input, nce_layers=self.nce_layers, encode_only=True)
-        
-        # Rozdelenie výsledkov späť
+    
         feat_q = [f[:tgt.size(0)] for f in combined_feats]
         feat_k = [f[tgt.size(0):] for f in combined_feats]
 
