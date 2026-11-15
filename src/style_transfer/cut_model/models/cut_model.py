@@ -1,4 +1,3 @@
-import numpy as np
 import torch
 from .base_model import BaseModel
 from . import networks
@@ -7,6 +6,14 @@ import util.util as util
 import itertools
 from .vgg_loss import VGGLoss
 from .id_loss import IDLoss
+
+import torch.nn.functional as F
+from .style_discovery import (
+    StyleEmbeddingDiscriminator, 
+    _non_overlapping_patches, 
+    spherical_kmeans, 
+    symmetric_contrastive_loss,
+)
 
 
 class CUTModel(BaseModel):
@@ -72,6 +79,12 @@ class CUTModel(BaseModel):
 
         self.netF = networks.define_F(opt.input_nc, opt.netF, opt.normG, not opt.no_dropout, opt.init_type, opt.init_gain, opt.no_antialias, self.gpu_ids, opt)
 
+        # ========================================================
+        # STYLE DISCOVERY: Initialize the Style Embedding Discriminator
+
+        # self.netStyle = StyleEmbeddingDiscriminator(in_channels=3).to(self.device)
+        # ========================================================
+
         if self.isTrain:
             self.netD = networks.define_D(opt.output_nc, opt.ndf, opt.netD, opt.n_layers_D, opt.normD, opt.init_type, opt.init_gain, opt.no_antialias, self.gpu_ids, opt)
             
@@ -91,8 +104,16 @@ class CUTModel(BaseModel):
             self.optimizers.append(self.optimizer_G)
             self.optimizers.append(self.optimizer_D)
 
+            # ========================================================
+            # STYLE DISCOVERY: Optimizer for the Style Embedding Discriminator
+
+            # self.optimizer_style = torch.optim.Adam(self.netStyle.parameters(), lr=opt.lr, betas=(opt.beta1, 0.999))
+            # self.optimizers.append(self.optimizer_style)
+
+            #self.loss_names.extend(['Style_SelfSup', 'G_StyleMatch'])
+            # ========================================================
+
     def data_dependent_initialize(self, data):
-        bs_per_gpu = data["A"].size(0) // max(len(self.opt.gpu_ids), 1)
         self.set_input(data)
 
         self.forward()                     
@@ -104,21 +125,58 @@ class CUTModel(BaseModel):
                 self.optimizers.append(self.optimizer_F)
 
     def optimize_parameters(self):
+        # Generate fake_B
         self.forward()
 
-        # update D
+        # ========================================================
+        # STYLE DISCOVERY: Train Style Discriminator
+
+        # self.set_requires_grad([self.netStyle], True)
+        # self.netStyle.train()
+        # self.optimizer_style.zero_grad()
+        # combined_real = torch.cat((self.real_A, self.real_B), dim=0)
+        # first_patches, second_patches = _non_overlapping_patches(combined_real, patch_size=32)
+        # first_embeddings = self.netStyle(first_patches)
+        # second_embeddings = self.netStyle(second_patches)
+        # image_embeddings = F.normalize(first_embeddings.detach() + second_embeddings.detach(), dim=1)
+        # labels, centroids = spherical_kmeans(image_embeddings, num_clusters=8, iterations=5)
+        # self.loss_Style_SelfSup = symmetric_contrastive_loss(first_embeddings, second_embeddings, temperature=0.1)
+        # self.loss_Style_SelfSup.backward()
+        # self.optimizer_style.step()
+        # ========================================================
+
+        # --------------------------------------------------------
+        # 1. Update D - Discriminator
+        # --------------------------------------------------------
         self.set_requires_grad(self.netD, True)
         self.optimizer_D.zero_grad()
         self.loss_D = self.compute_D_loss()
         self.loss_D.backward()
         self.optimizer_D.step()
 
-        # update G and E
+        # --------------------------------------------------------
+        # 2. Update G, E, F - Generator
+        # --------------------------------------------------------
         self.set_requires_grad(self.netD, False)
+
+        # self.netStyle.eval() # STYLE DISCOVERY
+        
         self.optimizer_G.zero_grad()
         if self.opt.netF == 'mlp_sample':
             self.optimizer_F.zero_grad()
+            
         self.loss_G = self.compute_G_loss()
+        
+        # ========================================================
+        # STYLE DISCOVERY: Compute Style Matching Loss
+
+        # with torch.no_grad():
+        #     reference_style = self.netStyle(self.real_B)
+        # generated_style = self.netStyle(self.fake_B)
+        # self.loss_G_StyleMatch = (1.0 - F.cosine_similarity(generated_style, reference_style, dim=1)).mean() * 5.0
+        # self.loss_G = self.loss_G + self.loss_G_StyleMatch
+        # ========================================================
+
         self.loss_G.backward()
         
         torch.nn.utils.clip_grad_norm_(itertools.chain(self.netG.parameters(), self.netE.parameters()), max_norm=10.0)
@@ -186,7 +244,7 @@ class CUTModel(BaseModel):
 
         self.loss_G_ID = self.criterionID(self.real_A, self.fake_B) * 1.0
 
-        self.loss_G = self.loss_G_GAN + self.loss_NCE + self.loss_G_VGG + self.loss_G_color + self.loss_G_ID
+        self.loss_G = self.loss_G_GAN + loss_NCE_both + self.loss_G_VGG + self.loss_G_color + self.loss_G_ID
         return self.loss_G
 
     def calculate_NCE_loss(self, src, tgt):
