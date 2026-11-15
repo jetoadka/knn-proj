@@ -53,7 +53,7 @@ if __name__ == '__main__':
         wandb.init(
             entity="knn-proj",
             project="style-transfer",
-            name="contrastive-CUT-50M-param",
+            name=opt.wandb_name,
             config=vars(opt)
         )
 
@@ -127,9 +127,9 @@ if __name__ == '__main__':
                     
                     visuals = model.get_current_visuals()
                     wandb.log({
-                        "1_Realna_Cista_Tvar": wandb.Image(tensor2im(visuals['real_A'])),
-                        "2_Nasa_Vygenerovana_Novina": wandb.Image(tensor2im(visuals['fake_B'])),
-                        "3_Vzorova_Realna_Novina": wandb.Image(tensor2im(visuals['real_B']))
+                        "1_real_A": wandb.Image(tensor2im(visuals['real_A'])),
+                        "2_fake_B": wandb.Image(tensor2im(visuals['fake_B'])),
+                        "3_real_B": wandb.Image(tensor2im(visuals['real_B']))
                     })
 
                 if total_iters % opt.print_freq == 0:
@@ -162,12 +162,13 @@ if __name__ == '__main__':
 
 
         # Na konci každej epochy:
+        # in the end of every epoch
         if epoch % opt.save_epoch_freq == 0:
-            # 1. Ukladá výhradne rank 0
+            # Saving is done exclusively by rank 0
             if int(os.environ.get("RANK", 0)) == 0:
                 print(f'saving the model at the end of epoch {epoch}, iters {total_iters}')
                 
-                # Uloženie cez reálne underlying modely (obíde DDP obal, aby sa uložili čisté váhy)
+                # Save using the underlying real models (bypass DDP wrapper to save clean weights)
                 for name in model.model_names:
                     net = getattr(model, 'net' + name)
                     if isinstance(net, torch.nn.parallel.DistributedDataParallel):
@@ -176,7 +177,7 @@ if __name__ == '__main__':
                     save_path = os.path.join(model.save_dir, save_filename)
                     torch.save(net.state_dict(), save_path)
                     
-                # Uložíme aj 'latest' pre istotu
+                # Also save 'latest' for convenience
                 for name in model.model_names:
                     net = getattr(model, 'net' + name)
                     if isinstance(net, torch.nn.parallel.DistributedDataParallel):
@@ -185,7 +186,7 @@ if __name__ == '__main__':
                     save_path = os.path.join(model.save_dir, save_filename)
                     torch.save(net.state_dict(), save_path)
 
-            # 2. Bezpečné počkanie pre ostatné karty bez deadlocku:
+            # Safe wait for other GPUs to finish saving to avoid deadlock
             if torch.distributed.is_initialized():
                 torch.distributed.barrier()
 

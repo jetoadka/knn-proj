@@ -235,17 +235,41 @@ class CUTModel(BaseModel):
         else:
             loss_NCE_both = self.loss_NCE
 
+        # VGG loss for perceptual similarity
         self.loss_G_VGG = self.criterionVGG(self.fake_B, self.real_B) * 2000.0
 
-        mean_fake = self.fake_B.mean(dim=[2, 3])
-        mean_real = self.real_B.mean(dim=[2, 3])
-        
-        self.loss_G_color = torch.nn.functional.mse_loss(mean_fake, mean_real) * 1.0
+        # ========================================================
+        # PCA / Covariance Color Loss: color distribution matching between real and generated images
 
+        B, C, H, W = self.fake_B.shape
+        
+        # 2D images are reshaped to a 2D tensor of shape (B, C, H*W) for easier computation of mean and covariance
+        fake_pixels = self.fake_B.view(B, C, -1)
+        real_pixels = self.real_B.view(B, C, -1)
+
+        # Compute the mean color for each image in the batch
+        mean_fake = fake_pixels.mean(dim=2, keepdim=True)
+        mean_real = real_pixels.mean(dim=2, keepdim=True)
+        loss_color_mean = torch.nn.functional.mse_loss(mean_fake, mean_real)
+
+        # Covariance matrix is computed as (X - mean) * (X - mean)^T / (H*W)
+        fake_centered = fake_pixels - mean_fake
+        real_centered = real_pixels - mean_real
+        
+        cov_fake = torch.bmm(fake_centered, fake_centered.transpose(1, 2)) / (H * W)
+        cov_real = torch.bmm(real_centered, real_centered.transpose(1, 2)) / (H * W)
+        loss_color_cov = torch.nn.functional.mse_loss(cov_fake, cov_real)
+
+        # Combine the mean and covariance losses with a weight for the final color loss
+        self.loss_G_color = (loss_color_mean + loss_color_cov) * 5.0
+        # ================================================================
+
+        # ID Loss (ArcFace) for intention preservation
         self.loss_G_ID = self.criterionID(self.real_A, self.fake_B) * 1.0
 
         self.loss_G = self.loss_G_GAN + loss_NCE_both + self.loss_G_VGG + self.loss_G_color + self.loss_G_ID
         return self.loss_G
+
 
     def calculate_NCE_loss(self, src, tgt):
         n_layers = len(self.nce_layers)

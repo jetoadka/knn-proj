@@ -40,5 +40,8 @@ class TrainOptions(BaseOptions):
         parser.add_argument('--lr_policy', type=str, default='linear', help='learning rate policy. [linear | step | plateau | cosine]')
         parser.add_argument('--lr_decay_iters', type=int, default=50, help='multiply by a gamma every lr_decay_iters iterations')
 
+        # WANB parameters
+        parser.add_argument('--wandb_name', type=str, default='cond-CUT-v', help='Name of the W&B run')
+
         self.isTrain = True
         return parser
