@@ -2,10 +2,11 @@ import torch
 from .base_model import BaseModel
 from . import networks
 from .patchnce import PatchNCELoss
-import util.util as util
+from util import util
 import itertools
 from .vgg_loss import VGGLoss
 from .id_loss import IDLoss
+from .landmark_finetune import LandmarkLoss
 
 import torch.nn.functional as F
 from .style_discovery import (
@@ -35,8 +36,10 @@ class CUTModel(BaseModel):
                             type=util.str2bool, nargs='?', const=True, default=False,
                             help="Enforce flip-equivariance as additional regularization. It's used by FastCUT, but not CUT")
         
-        # ADD: Argument for the size of the latent style vector
         parser.add_argument('--nz', type=int, default=256, help='size of the latent style vector')
+
+        parser.add_argument('--lambda_LM', type=float, default=0.0, help='weight of the landmark loss (0 = off)')
+        parser.add_argument('--lm_ckpt', type=str, default=None, help='fine-tuned FAN weights, e.g. fan_r2.pth')
 
         parser.set_defaults(pool_size=0)  # no image pooling
 
@@ -57,7 +60,7 @@ class CUTModel(BaseModel):
     def __init__(self, opt):
         BaseModel.__init__(self, opt)
 
-        self.loss_names = ['G_GAN', 'D_real', 'D_fake', 'D_mismatch', 'G', 'NCE', 'G_VGG', 'G_color', 'G_ID', 'G_style_rec']
+        self.loss_names = ['G_GAN', 'D_real', 'D_fake', 'D_mismatch', 'G', 'NCE', 'G_VGG', 'G_color', 'G_ID', 'G_style_rec', 'G_LM']
         self.visual_names = ['real_A', 'fake_B', 'real_B']
         self.nce_layers = [int(i) for i in self.opt.nce_layers.split(',')]
 
@@ -92,6 +95,7 @@ class CUTModel(BaseModel):
             self.criterionGAN = networks.GANLoss(opt.gan_mode).to(self.device)
             self.criterionNCE = []
             self.criterionID = IDLoss(self.device)
+            self.criterionLM = LandmarkLoss(self.device, ckpt=opt.lm_ckpt) if opt.lambda_LM > 0 else None
 
             for nce_layer in self.nce_layers:
                 self.criterionNCE.append(PatchNCELoss(opt).to(self.device))
@@ -296,7 +300,13 @@ class CUTModel(BaseModel):
         # ID Loss (ArcFace) for intention preservation
         self.loss_G_ID = self.criterionID(self.real_A, self.fake_B) * 1.0
 
-        self.loss_G = self.loss_G_GAN + loss_NCE_both + self.loss_G_VGG + self.loss_G_color + self.loss_G_ID + self.loss_G_style_rec
+        # Landmark loss: keep facial structure (eyes, nose, mouth, pose) of real_A
+        if self.criterionLM is not None:
+            self.loss_G_LM = self.criterionLM(self.real_A, self.fake_B) * self.opt.lambda_LM
+        else:
+            self.loss_G_LM = 0.0
+
+        self.loss_G = self.loss_G_GAN + loss_NCE_both + self.loss_G_VGG + self.loss_G_color + self.loss_G_ID + self.loss_G_style_rec + self.loss_G_LM
         return self.loss_G
 
 
