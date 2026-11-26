@@ -118,7 +118,7 @@ if __name__ == '__main__':
             if rank == 0:
                 if total_iters % opt.print_freq == 0:
                     t_data = iter_start_time - iter_data_time
-                    wandb.log(model.get_current_losses())
+                    wandb.log(model.get_current_losses(), step=total_iters)
                     
                 if total_iters % opt.display_freq == 0:
                     save_result = total_iters % opt.update_html_freq == 0
@@ -130,7 +130,7 @@ if __name__ == '__main__':
                         "1_real_A": wandb.Image(tensor2im(visuals['real_A'])),
                         "2_fake_B": wandb.Image(tensor2im(visuals['fake_B'])),
                         "3_real_B": wandb.Image(tensor2im(visuals['real_B']))
-                    })
+                    }, step=total_iters)
 
                 if total_iters % opt.print_freq == 0:
                     losses = model.get_current_losses()

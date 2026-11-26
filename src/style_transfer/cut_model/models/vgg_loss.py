@@ -1,85 +1,72 @@
 import torch
 import torch.nn as nn
-import torchvision.models as models
+import torch.nn.functional as F
+from torchvision import models
 
 
 class VGGLoss(nn.Module):
-
-    def __init__(self):
-        super(VGGLoss, self).__init__()
+    def __init__(self, crop_size=112, num_crops=4, layer_weights=(1.0, 1.0, 3.0, 10.0, 10.0)):
+        super().__init__()
         # Load pre-trained VGG-16 network
-        vgg = models.vgg16(pretrained=True).features
-
-        # Slice the network into 4 blocks to capture texture/style at different depth levels
-        self.slice1 = torch.nn.Sequential()
-        self.slice2 = torch.nn.Sequential()
-        self.slice3 = torch.nn.Sequential()
-        self.slice4 = torch.nn.Sequential()
-        self.slice5 = torch.nn.Sequential()
-
-        for x in range(4):
-            self.slice1.add_module(str(x), vgg[x])
-        for x in range(4, 9):
-            self.slice2.add_module(str(x), vgg[x])
-        for x in range(9, 16):
-            self.slice3.add_module(str(x), vgg[x])
-        for x in range(16, 23):
-            self.slice4.add_module(str(x), vgg[x])
-        for x in range(23, 30):
-            self.slice5.add_module(str(x), vgg[x])
-
-        # Freeze weights (acts as a fixed feature extractor, no gradients computed)
+        vgg = models.vgg16(weights=models.VGG16_Weights.IMAGENET1K_V1).features
+        # Slice the network into blocks to capture texture/style at different depth levels
+        self.slices = nn.ModuleList([
+            nn.Sequential(*[vgg[x] for x in range(0, 4)]),    # relu1_2
+            nn.Sequential(*[vgg[x] for x in range(4, 9)]),    # relu2_2
+            nn.Sequential(*[vgg[x] for x in range(9, 16)]),   # relu3_3
+            nn.Sequential(*[vgg[x] for x in range(16, 23)]),  # relu4_3
+            nn.Sequential(*[vgg[x] for x in range(23, 30)]),  # relu5_3
+        ])
         for param in self.parameters():
             param.requires_grad = False
 
-        self.weights = [1.0, 1.0, 1.0, 1.0, 1.0]  # Weights for each layer's contribution to the style loss
+        self.crop_size = crop_size
+        self.num_crops = num_crops
+        self.layer_weights = layer_weights
+
+        # ImageNet normalization (input from generator [-1,1])
+        self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer('std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+    def _normalize(self, x):
+        x = (x + 1.0) * 0.5  # [-1, 1] -> [0, 1]
+        return (x - self.mean) / self.std
+
+    def _random_crops(self, x, crop_size):
+        _, _, H, W = x.shape
+        if H <= crop_size or W <= crop_size:
+            return x
+        crops = []
+        for _ in range(self.num_crops):
+            top = torch.randint(0, H - crop_size + 1, (1,), device=x.device).item()
+            left = torch.randint(0, W - crop_size + 1, (1,), device=x.device).item()
+            crops.append(x[:, :, top:top + crop_size, left:left + crop_size])
+        return torch.cat(crops, dim=0)
+
+    @staticmethod
+    def _calc_mean_std(feat, eps=1e-5):
+        B, C = feat.shape[:2]
+        feat_flat = feat.view(B, C, -1)
+        mean = feat_flat.mean(dim=2)
+        std = (feat_flat.var(dim=2, unbiased=False) + eps).sqrt()
+        return mean, std
 
     def forward(self, fake, target):
-        # Map GAN image range [-1, 1] to [0, 1] before ImageNet normalization
-        fake = (fake + 1) / 2.0
-        target = (target + 1) / 2.0
+        # Random 112x112 patches for local texture (halftone/hatchures)
+        crop_size = min(self.crop_size, fake.shape[2], fake.shape[3], target.shape[2], target.shape[3])
+        fake_crops = self._normalize(self._random_crops(fake, crop_size))
+        target_crops = self._normalize(self._random_crops(target, crop_size))
 
-        mean = (
-            torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1).to(fake.device)
-        )
-        std = (
-            torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1).to(fake.device)
-        )
+        # AdaIN style loss (mean + std) with weights for deeper layers
+        total_loss = 0.0
+        x, y = fake_crops, target_crops
+        for slice_net, w in zip(self.slices, self.layer_weights):
+            x = slice_net(x)
+            with torch.no_grad():
+                y = slice_net(y)
+            mean_x, std_x = self._calc_mean_std(x)
+            mean_y, std_y = self._calc_mean_std(y)
+            total_loss = total_loss + w * (F.mse_loss(mean_x, mean_y) + F.mse_loss(std_x, std_y))
 
-        fake = (fake - mean) / std
-        target = (target - mean) / std
-        loss = 0.0
-
-        # Extract features across layers and accumulate style loss with weights
-        h_fake = self.slice1(fake)
-        h_target = self.slice1(target)
-        loss += self.weights[0] * self._gram_loss(h_fake, h_target)
-
-        h_fake = self.slice2(h_fake)
-        h_target = self.slice2(h_target)
-        loss += self.weights[1] * self._gram_loss(h_fake, h_target)
-
-        h_fake = self.slice3(h_fake)
-        h_target = self.slice3(h_target)
-        loss += self.weights[2] * self._gram_loss(h_fake, h_target)
-
-        h_fake = self.slice4(h_fake)
-        h_target = self.slice4(h_target)
-        loss += self.weights[3] * self._gram_loss(h_fake, h_target)
-
-        h_fake = self.slice5(h_fake)
-        h_target = self.slice5(h_target)
-        loss += self.weights[4] * self._gram_loss(h_fake, h_target)
-
-        return loss
-
-    def _gram_loss(self, x, y):
-        # Compute Gram matrix (measures texture/style correlations while ignoring spatial geometry)
-        b, c, h, w = x.size()
-        x_view = x.view(b, c, h * w)
-        y_view = y.view(b, c, h * w)
-
-        x_gram = torch.bmm(x_view, x_view.transpose(1, 2)) / (c * h * w)
-        y_gram = torch.bmm(y_view, y_view.transpose(1, 2)) / (c * h * w)
-
-        return torch.nn.functional.mse_loss(x_gram, y_gram)
+        # Normalization 
+        return total_loss / sum(self.layer_weights)

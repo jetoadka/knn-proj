@@ -655,7 +655,7 @@ class StyleEncoder(nn.Module):
             self.fc_mean = nn.Linear(dim, style_dim)  # , 1, 1, 0)
             self.fc_var = nn.Linear(dim, style_dim)  # , 1, 1, 0)
         else:
-            self.model += [nn.Conv2d(dim, style_dim, 1, 1, 0)]
+            self.model += [nn.Conv2d(dim, style_dim, 1, 1, 0, bias=False)]
 
         self.model = nn.Sequential(*self.model)
         self.output_dim = dim

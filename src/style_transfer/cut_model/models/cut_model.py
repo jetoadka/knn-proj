@@ -57,7 +57,7 @@ class CUTModel(BaseModel):
     def __init__(self, opt):
         BaseModel.__init__(self, opt)
 
-        self.loss_names = ['G_GAN', 'D_real', 'D_fake', 'G', 'NCE', 'G_VGG', 'G_color', 'G_ID']
+        self.loss_names = ['G_GAN', 'D_real', 'D_fake', 'D_mismatch', 'G', 'NCE', 'G_VGG', 'G_color', 'G_ID', 'G_style_rec']
         self.visual_names = ['real_A', 'fake_B', 'real_B']
         self.nce_layers = [int(i) for i in self.opt.nce_layers.split(',')]
 
@@ -75,8 +75,8 @@ class CUTModel(BaseModel):
         self.netG = networks.define_G(opt.input_nc, opt.output_nc, opt.ngf, opt.netG, opt.normG, not opt.no_dropout, opt.init_type, opt.init_gain, opt.no_antialias, opt.no_antialias_up, self.gpu_ids, opt)
         
         # 2. ADD: Style Encoder initialization
-        self.netE = networks.init_net(networks.E_adaIN(opt.input_nc, output_nc=opt.nz), opt.init_type, opt.init_gain, self.gpu_ids)
-
+        self.netE = networks.init_net(networks.E_adaIN(opt.input_nc, output_nc=opt.nz), 'kaiming', opt.init_gain, self.gpu_ids)
+        
         self.netF = networks.define_F(opt.input_nc, opt.netF, opt.normG, not opt.no_dropout, opt.init_type, opt.init_gain, opt.no_antialias, self.gpu_ids, opt)
 
         # ========================================================
@@ -86,8 +86,8 @@ class CUTModel(BaseModel):
         # ========================================================
 
         if self.isTrain:
-            self.netD = networks.define_D(opt.output_nc, opt.ndf, opt.netD, opt.n_layers_D, opt.normD, opt.init_type, opt.init_gain, opt.no_antialias, self.gpu_ids, opt)
-            
+            self.netD = networks.define_D(opt.output_nc * 2, opt.ndf, opt.netD, opt.n_layers_D, opt.normD, opt.init_type, opt.init_gain, opt.no_antialias, self.gpu_ids, opt)
+
             self.criterionVGG = VGGLoss().to(self.device)
             self.criterionGAN = networks.GANLoss(opt.gan_mode).to(self.device)
             self.criterionNCE = []
@@ -100,7 +100,7 @@ class CUTModel(BaseModel):
             
             # ADD: Optimizer training both the Generator and the Style Encoder
             self.optimizer_G = torch.optim.Adam(itertools.chain(self.netG.parameters(), self.netE.parameters()), lr=opt.lr, betas=(opt.beta1, opt.beta2)) 
-            self.optimizer_D = torch.optim.Adam(self.netD.parameters(), lr=opt.lr, betas=(opt.beta1, opt.beta2))
+            self.optimizer_D = torch.optim.Adam(self.netD.parameters(), lr=opt.lr * 0.25, betas=(opt.beta1, opt.beta2))
             self.optimizers.append(self.optimizer_G)
             self.optimizers.append(self.optimizer_D)
 
@@ -192,8 +192,15 @@ class CUTModel(BaseModel):
         self.image_paths = input['A_paths' if AtoB else 'B_paths']
 
     def forward(self):
-        # 1. Extract style code from real_B using the Style Encoder
-        self.style_code = self.netE(self.real_B)
+        # Extract style code from real_B using the Style Encoder
+        # self.style_code = self.netE(self.real_B)
+
+        if self.isTrain:
+            self.patch_size = min(self.real_B.shape[2], self.real_B.shape[3]) // 2
+            self.real_B_p1, self.real_B_p2 = _non_overlapping_patches(self.real_B, patch_size=self.patch_size)
+            self.style_code = F.normalize(self.netE(self.real_B_p2), dim=1)
+        else:
+            self.style_code = F.normalize(self.netE(self.real_B), dim=1)
         
         if self.opt.nce_idt:
             combined_input = torch.cat([self.real_A, self.real_B], dim=0)
@@ -205,21 +212,37 @@ class CUTModel(BaseModel):
             self.fake_B = self.netG(self.real_A, style=self.style_code)
 
     def compute_D_loss(self):
-        fake = self.fake_B.detach()
-        pred_fake = self.netD(fake)
+        # patch from fake_B + reference p2 -> False
+        fake_patch, _ = _non_overlapping_patches(self.fake_B.detach(), patch_size=self.patch_size)
+        fake_pair = torch.cat((fake_patch, self.real_B_p2), dim=1)
+        pred_fake = self.netD(fake_pair)
         self.loss_D_fake = self.criterionGAN(pred_fake, False).mean()
-        
-        self.pred_real = self.netD(self.real_B)
-        loss_D_real = self.criterionGAN(self.pred_real, True)
-        self.loss_D_real = loss_D_real.mean()
 
-        self.loss_D = (self.loss_D_fake + self.loss_D_real) * 0.5
+        # 2 different patches from the same image -> True
+        real_pair = torch.cat((self.real_B_p1, self.real_B_p2), dim=1)
+        self.pred_real = self.netD(real_pair)
+        self.loss_D_real = self.criterionGAN(self.pred_real, True).mean()
+
+        # patch from another in batch + reference p2 -> False
+        if self.real_B_p1.size(0) > 1:
+            p1_mismatched = torch.roll(self.real_B_p1, shifts=1, dims=0)
+            mismatch_pair = torch.cat((p1_mismatched, self.real_B_p2), dim=1)
+            pred_mismatch = self.netD(mismatch_pair)
+            self.loss_D_mismatch = self.criterionGAN(pred_mismatch, False).mean()
+            # prefer Fake and Mismatch, False and True have the same weight (50/50)
+            self.loss_D = (self.loss_D_real + 0.5 * (self.loss_D_fake + self.loss_D_mismatch)) * 0.5
+        else:
+            self.loss_D_mismatch = torch.tensor(0.0, device=self.device)
+            self.loss_D = (self.loss_D_fake + self.loss_D_real) * 0.5
+
         return self.loss_D
 
     def compute_G_loss(self):
-        fake = self.fake_B
+        # fake = self.fake_B
         if self.opt.lambda_GAN > 0.0:
-            pred_fake = self.netD(fake)
+            fake_patch, _ = _non_overlapping_patches(self.fake_B, patch_size=self.patch_size)
+            fake_pair = torch.cat((fake_patch, self.real_B_p2), dim=1)
+            pred_fake = self.netD(fake_pair)
             self.loss_G_GAN = self.criterionGAN(pred_fake, True).mean() * self.opt.lambda_GAN
         else:
             self.loss_G_GAN = 0.0
@@ -236,7 +259,13 @@ class CUTModel(BaseModel):
             loss_NCE_both = self.loss_NCE
 
         # VGG loss for perceptual similarity
-        self.loss_G_VGG = self.criterionVGG(self.fake_B, self.real_B) * 2000.0
+        self.loss_G_VGG = self.criterionVGG(self.fake_B, self.real_B) * 0.5
+
+        # Style Reconstruction Loss
+        self.set_requires_grad(self.netE, False)
+        style_fake = F.normalize(self.netE(self.fake_B), dim=1)
+        self.set_requires_grad(self.netE, True)
+        self.loss_G_style_rec = (1.0 - F.cosine_similarity(style_fake, self.style_code.detach(), dim=1)).mean() * 1.0
 
         # ========================================================
         # PCA / Covariance Color Loss: color distribution matching between real and generated images
@@ -261,13 +290,13 @@ class CUTModel(BaseModel):
         loss_color_cov = torch.nn.functional.mse_loss(cov_fake, cov_real)
 
         # Combine the mean and covariance losses with a weight for the final color loss
-        self.loss_G_color = (loss_color_mean + loss_color_cov) * 5.0
+        self.loss_G_color = (loss_color_mean + loss_color_cov) * 3.0
         # ================================================================
 
         # ID Loss (ArcFace) for intention preservation
         self.loss_G_ID = self.criterionID(self.real_A, self.fake_B) * 1.0
 
-        self.loss_G = self.loss_G_GAN + loss_NCE_both + self.loss_G_VGG + self.loss_G_color + self.loss_G_ID
+        self.loss_G = self.loss_G_GAN + loss_NCE_both + self.loss_G_VGG + self.loss_G_color + self.loss_G_ID + self.loss_G_style_rec
         return self.loss_G
 
 
