@@ -55,6 +55,14 @@ def prep_fan_tensor(x, pad=PAD):
         x = F.pad(x, (p, p, p, p), mode='reflect')
     return F.interpolate(x, size=(SIZE, SIZE), mode='bilinear', align_corners=False)
 
+def soft_argmax(h, beta=50.0):
+    """Heatmaps (B,K,H,W) -> normalized coordinates (B,K,2) in [0,1]."""
+    B, K, H, W = h.shape
+    p = F.softmax(h.view(B, K, -1) * beta, dim=-1).view(B, K, H, W)
+    xs = torch.linspace(0, 1, W, device=h.device)
+    ys = torch.linspace(0, 1, H, device=h.device)
+    return torch.stack([(p.sum(2) * xs).sum(-1), (p.sum(3) * ys).sum(-1)], -1)
+
 
 # ----------------------------------------------------------------- FAN loader
 def load_fan(device, ckpt=None):
@@ -157,8 +165,9 @@ class FaceDS(Dataset):
 
     def _load(self, p):
         im = Image.open(p).convert('RGB')
-        x = TF.to_tensor(im).unsqueeze(0)
-        return prep_fan_tensor(x)[0]
+        if im.size != (112, 112):
+            im = im.resize((112, 112), Image.BICUBIC)
+        return TF.to_tensor(im)
 
     def __getitem__(self, i):
         p = self.paths[i]
@@ -221,22 +230,19 @@ def train(args):
         for it, (clean, inp, is_fake) in enumerate(dl):
             clean, inp, is_fake = clean.to(dev), inp.to(dev), is_fake.to(dev)
             with torch.no_grad():
-                t_out = teacher(clean)  # pseudo-annotations from the clean face
+                t_out = teacher(prep_fan_tensor(clean))
                 aug = augment_news(inp)
-                # fake_B is already newspaper-like: only add light noise, no second halftone.
-                # Clean faces are kept with probability p_clean so modern photos are not forgotten.
                 keep = (is_fake | (torch.rand(inp.size(0), device=dev) < args.p_clean)).view(-1, 1, 1, 1)
                 light = (inp + torch.randn_like(inp) * 0.02).clamp(0, 1)
-                inp = torch.where(keep, light, aug)
+                inp = prep_fan_tensor(torch.where(keep, light, aug))
 
             loss = heatmap_distill_loss(student(inp), t_out, thr=args.thr_a)
 
-            # real newspaper faces: pseudo-labels, confident keypoints only
             if b_iter is not None:
                 b = next(b_iter)[0].to(dev)
                 with torch.no_grad():
-                    t_b = pl_net(b)
-                b_in = (b + torch.randn_like(b) * 0.02).clamp(0, 1)
+                    t_b = pl_net(prep_fan_tensor(b))
+                b_in = prep_fan_tensor((b + torch.randn_like(b) * 0.02).clamp(0, 1))
                 loss = loss + args.w_b * heatmap_distill_loss(student(b_in), t_b, thr=args.thr_b)
 
             opt.zero_grad()
@@ -260,12 +266,12 @@ def peak_xy(h):
 @torch.no_grad()
 def evaluate(args):
     """Keypoint error (heatmap px, 64x64) against the teacher's keypoints on the clean face.
-    Compares the original FAN and the fine-tuned FAN on augmented and on fake_B inputs."""
+    Compares the original FAN and the fine-tuned FAN on clean, augmented and fake_B inputs."""
     dev = torch.device('cuda')
     orig = freeze(load_fan(dev))
     tuned = freeze(load_fan(dev, args.ckpt))
     dl = DataLoader(FaceDS(args.a_dir, args.fake_dir, p_fake=1.0), batch_size=8, num_workers=2)
-    res = {'orig_aug': [], 'tuned_aug': [], 'orig_fake': [], 'tuned_fake': []}
+    res = {'tuned_clean': [], 'orig_aug': [], 'tuned_aug': [], 'orig_fake': [], 'tuned_fake': []}
 
     def err(net, x, tp, w):
         e = (peak_xy(net(x)[-1]) - tp).norm(dim=-1)
@@ -273,15 +279,22 @@ def evaluate(args):
 
     for clean, inp, is_fake in dl:
         clean, inp, is_fake = clean.to(dev), inp.to(dev), is_fake.to(dev)
-        t = orig(clean)[-1]
+        clean_fan = prep_fan_tensor(clean)
+        t = orig(clean_fan)[-1]
         w = (t.amax(dim=(2, 3)) > 0.3).float()  # only confident keypoints
         tp = peak_xy(t)
-        aug = augment_news(clean)
-        res['orig_aug'].append(err(orig, aug, tp, w))
-        res['tuned_aug'].append(err(tuned, aug, tp, w))
+
+        res['tuned_clean'].append(err(tuned, clean_fan, tp, w))
+
+        aug_fan = prep_fan_tensor(augment_news(clean))
+        res['orig_aug'].append(err(orig, aug_fan, tp, w))
+        res['tuned_aug'].append(err(tuned, aug_fan, tp, w))
+
         if is_fake.any():
-            res['orig_fake'].append(err(orig, inp, tp, w))
-            res['tuned_fake'].append(err(tuned, inp, tp, w))
+            inp_fan = prep_fan_tensor(inp)
+            res['orig_fake'].append(err(orig, inp_fan, tp, w))
+            res['tuned_fake'].append(err(tuned, inp_fan, tp, w))
+
     for k, v in res.items():
         if v:
             print(f'{k:12s} {sum(v) / len(v):.3f} px')
@@ -294,23 +307,25 @@ class LandmarkLoss(nn.Module):
          self.loss_G_LM = self.criterionLM(self.real_A, self.fake_B) * lambda_LM
     Both inputs are in the GAN range [-1, 1]."""
 
-    def __init__(self, device, ckpt=None, conf_thr=0.3):
+    def __init__(self, device, ckpt=None, conf_thr=0.3, coord_w=10.0):
         super().__init__()
         self.net = freeze(load_fan(device, ckpt))
-        self.thr = conf_thr
+        self.thr, self.coord_w = conf_thr, coord_w
 
     @staticmethod
     def _prep(x):
-        x = (x + 1) / 2.0  # [-1, 1] -> [0, 1]
-        return prep_fan_tensor(x)
+        return prep_fan_tensor((x + 1) / 2.0)
 
     def forward(self, real_A, fake_B):
         with torch.no_grad():
-            h_real = self.net(self._prep(real_A))[-1]  # target heatmaps
-        h_fake = self.net(self._prep(fake_B))[-1]      # gradient flows through this branch
-        w = (h_real.amax(dim=(2, 3)) > self.thr).float()  # skip keypoints not visible in real_A
-        per_kp = ((h_fake - h_real) ** 2).mean(dim=(2, 3))
-        return (per_kp * w).sum() / w.sum().clamp(min=1)
+            h_real = self.net(self._prep(real_A))[-1]
+        h_fake = self.net(self._prep(fake_B))[-1]
+        w = (h_real.amax(dim=(2, 3)) > self.thr).float()
+        den = w.sum().clamp(min=1)
+        hm = (((h_fake - h_real) ** 2).mean(dim=(2, 3)) * w).sum() / den
+        c_real, c_fake = soft_argmax(h_real), soft_argmax(h_fake)
+        coord = ((c_fake - c_real).abs().sum(-1) * w).sum() / den
+        return hm + self.coord_w * coord
 
 
 if __name__ == '__main__':

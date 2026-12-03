@@ -1,3 +1,5 @@
+import os
+
 import torch
 from .base_model import BaseModel
 from . import networks
@@ -38,8 +40,15 @@ class CUTModel(BaseModel):
         
         parser.add_argument('--nz', type=int, default=256, help='size of the latent style vector')
 
+        parser.add_argument('--lambda_VGG', type=float, default=0.5, help='weight for VGG loss')
+        parser.add_argument('--lambda_color', type=float, default=3.0, help='weight for color mean/cov loss')
+        parser.add_argument('--lambda_ID', type=float, default=1.0, help='weight for ArcFace identity loss')
+        parser.add_argument('--lambda_style_rec', type=float, default=0.5, help='weight for style reconstruction loss')
+        parser.add_argument('--d_lr_mult', type=float, default=0.25, help='discriminator lr multiplier relative to --lr')
+
         parser.add_argument('--lambda_LM', type=float, default=0.0, help='weight of the landmark loss (0 = off)')
         parser.add_argument('--lm_ckpt', type=str, default=None, help='fine-tuned FAN weights, e.g. fan_r2.pth')
+        parser.add_argument('--lm_coord_w', type=float, default=10.0, help='weight of the soft-argmax coordinate term')
 
         parser.set_defaults(pool_size=0)  # no image pooling
 
@@ -95,7 +104,11 @@ class CUTModel(BaseModel):
             self.criterionGAN = networks.GANLoss(opt.gan_mode).to(self.device)
             self.criterionNCE = []
             self.criterionID = IDLoss(self.device)
-            self.criterionLM = LandmarkLoss(self.device, ckpt=opt.lm_ckpt) if opt.lambda_LM > 0 else None
+            if opt.lambda_LM > 0:
+                assert opt.lm_ckpt, '--lm_ckpt is required when --lambda_LM > 0'
+                self.criterionLM = LandmarkLoss(self.device, ckpt=opt.lm_ckpt, coord_w=opt.lm_coord_w)
+            else:
+                self.criterionLM = None
 
             for nce_layer in self.nce_layers:
                 self.criterionNCE.append(PatchNCELoss(opt).to(self.device))
@@ -104,7 +117,9 @@ class CUTModel(BaseModel):
             
             # ADD: Optimizer training both the Generator and the Style Encoder
             self.optimizer_G = torch.optim.Adam(itertools.chain(self.netG.parameters(), self.netE.parameters()), lr=opt.lr, betas=(opt.beta1, opt.beta2)) 
-            self.optimizer_D = torch.optim.Adam(self.netD.parameters(), lr=opt.lr * 0.25, betas=(opt.beta1, opt.beta2))
+            self.optimizer_D = torch.optim.Adam(
+                self.netD.parameters(), lr=opt.lr * opt.d_lr_mult, betas=(opt.beta1, opt.beta2)
+            )            
             self.optimizers.append(self.optimizer_G)
             self.optimizers.append(self.optimizer_D)
 
@@ -263,42 +278,62 @@ class CUTModel(BaseModel):
             loss_NCE_both = self.loss_NCE
 
         # VGG loss for perceptual similarity
-        self.loss_G_VGG = self.criterionVGG(self.fake_B, self.real_B) * 0.5
+        if self.opt.lambda_VGG > 0.0:
+            self.loss_G_VGG = self.criterionVGG(self.fake_B, self.real_B) * self.opt.lambda_VGG
+        else:
+            self.loss_G_VGG = 0.0
 
-        # Style Reconstruction Loss
-        self.set_requires_grad(self.netE, False)
-        style_fake = F.normalize(self.netE(self.fake_B), dim=1)
-        self.set_requires_grad(self.netE, True)
-        self.loss_G_style_rec = (1.0 - F.cosine_similarity(style_fake, self.style_code.detach(), dim=1)).mean() * 1.0
+        # Style reconstruction against a different patch of the same reference (no content copying)
+        if self.opt.lambda_style_rec > 0.0:
+            fake_patch, _ = _non_overlapping_patches(self.fake_B, patch_size=self.patch_size)
+            self.set_requires_grad(self.netE, False)
+            style_fake = F.normalize(self.netE(fake_patch), dim=1)
+            self.set_requires_grad(self.netE, True)
+            if style_fake.size(0) > 1:
+                with torch.no_grad():
+                    style_pos = F.normalize(self.netE(self.real_B_p1), dim=1)
+                logits = style_fake @ style_pos.t() / 0.1
+                labels = torch.arange(style_fake.size(0), device=logits.device)
+                self.loss_G_style_rec = F.cross_entropy(logits, labels) * self.opt.lambda_style_rec
+            else:
+                self.loss_G_style_rec = torch.tensor(0.0, device=self.device)
+        else:
+            self.loss_G_style_rec = 0.0
 
         # ========================================================
         # PCA / Covariance Color Loss: color distribution matching between real and generated images
 
-        B, C, H, W = self.fake_B.shape
-        
-        # 2D images are reshaped to a 2D tensor of shape (B, C, H*W) for easier computation of mean and covariance
-        fake_pixels = self.fake_B.view(B, C, -1)
-        real_pixels = self.real_B.view(B, C, -1)
+        if self.opt.lambda_color > 0.0:
+            B, C, H, W = self.fake_B.shape
+            # 2D images are reshaped to a 2D tensor (B, C, H*W) for easier computation of mean and covariance
+            fake_pixels = self.fake_B.view(B, C, -1)
+            real_pixels = self.real_B.view(B, C, -1)
 
-        # Compute the mean color for each image in the batch
-        mean_fake = fake_pixels.mean(dim=2, keepdim=True)
-        mean_real = real_pixels.mean(dim=2, keepdim=True)
-        loss_color_mean = torch.nn.functional.mse_loss(mean_fake, mean_real)
+            # Compute the mean color for each image in the batch
+            mean_fake = fake_pixels.mean(dim=2, keepdim=True)
+            mean_real = real_pixels.mean(dim=2, keepdim=True)
+            loss_color_mean = torch.nn.functional.mse_loss(mean_fake, mean_real)
 
-        # Covariance matrix is computed as (X - mean) * (X - mean)^T / (H*W)
-        fake_centered = fake_pixels - mean_fake
-        real_centered = real_pixels - mean_real
-        
-        cov_fake = torch.bmm(fake_centered, fake_centered.transpose(1, 2)) / (H * W)
-        cov_real = torch.bmm(real_centered, real_centered.transpose(1, 2)) / (H * W)
-        loss_color_cov = torch.nn.functional.mse_loss(cov_fake, cov_real)
+            # Covariance matrix is computed as (X - mean) * (X - mean)^T / (H*W)
+            fake_centered = fake_pixels - mean_fake
+            real_centered = real_pixels - mean_real
 
-        # Combine the mean and covariance losses with a weight for the final color loss
-        self.loss_G_color = (loss_color_mean + loss_color_cov) * 3.0
+            cov_fake = torch.bmm(fake_centered, fake_centered.transpose(1, 2)) / (H * W)
+            cov_real = torch.bmm(real_centered, real_centered.transpose(1, 2)) / (H * W)
+            loss_color_cov = torch.nn.functional.mse_loss(cov_fake, cov_real)
+
+            # Combine the mean and covariance losses with a weight for the final color loss
+            self.loss_G_color = (loss_color_mean + loss_color_cov) * self.opt.lambda_color
+        else:
+            self.loss_G_color = 0.0
+
         # ================================================================
 
         # ID Loss (ArcFace) for intention preservation
-        self.loss_G_ID = self.criterionID(self.real_A, self.fake_B) * 1.0
+        if self.opt.lambda_ID > 0.0:
+            self.loss_G_ID = self.criterionID(self.real_A, self.fake_B) * self.opt.lambda_ID
+        else:
+            self.loss_G_ID = 0.0
 
         # Landmark loss: keep facial structure (eyes, nose, mouth, pose) of real_A
         if self.criterionLM is not None:
