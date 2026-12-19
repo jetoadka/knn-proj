@@ -5,7 +5,7 @@ from torchvision import models
 
 
 class VGGLoss(nn.Module):
-    def __init__(self, crop_size=112, num_crops=4, layer_weights=(1.0, 1.0, 3.0, 10.0, 10.0)):
+    def __init__(self, crop_size=None, num_crops=4, layer_weights=(1.0, 1.0, 3.0, 5.0, 5.0)):
         super().__init__()
         # Load pre-trained VGG-16 network
         vgg = models.vgg16(weights=models.VGG16_Weights.IMAGENET1K_V1).features
@@ -52,10 +52,13 @@ class VGGLoss(nn.Module):
         return mean, std
 
     def forward(self, fake, target):
-        # Random 112x112 patches for local texture (halftone/hatchures)
-        crop_size = min(self.crop_size, fake.shape[2], fake.shape[3], target.shape[2], target.shape[3])
-        fake_crops = self._normalize(self._random_crops(fake, crop_size))
-        target_crops = self._normalize(self._random_crops(target, crop_size))
+        # Whole image: global statistics only
+        if self.crop_size is None:
+            fake_crops, target_crops = self._normalize(fake), self._normalize(target)
+        else:
+            crop_size = min(self.crop_size, fake.shape[2], fake.shape[3], target.shape[2], target.shape[3])
+            fake_crops = self._normalize(self._random_crops(fake, crop_size))
+            target_crops = self._normalize(self._random_crops(target, crop_size))
 
         # AdaIN style loss (mean + std) with weights for deeper layers
         total_loss = 0.0

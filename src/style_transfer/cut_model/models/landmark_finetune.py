@@ -303,14 +303,14 @@ def evaluate(args):
 # ------------------------------------------------- loss for cut_model.py
 class LandmarkLoss(nn.Module):
     """Usage in CUTModel:
-         self.criterionLM = LandmarkLoss(self.device, ckpt='fan_r2.pth')
-         self.loss_G_LM = self.criterionLM(self.real_A, self.fake_B) * lambda_LM
+        self.criterionLM = LandmarkLoss(self.device, ckpt='fan_r2.pth')
+        self.loss_G_LM = self.criterionLM(self.real_A, self.fake_B) * lambda_LM
     Both inputs are in the GAN range [-1, 1]."""
 
-    def __init__(self, device, ckpt=None, conf_thr=0.3, coord_w=10.0):
+    def __init__(self, device, ckpt=None, conf_thr=0.3, hm_w=1500.0, coord_w=5.0):
         super().__init__()
         self.net = freeze(load_fan(device, ckpt))
-        self.thr, self.coord_w = conf_thr, coord_w
+        self.thr, self.hm_w, self.coord_w = conf_thr, hm_w, coord_w
 
     @staticmethod
     def _prep(x):
@@ -325,7 +325,9 @@ class LandmarkLoss(nn.Module):
         hm = (((h_fake - h_real) ** 2).mean(dim=(2, 3)) * w).sum() / den
         c_real, c_fake = soft_argmax(h_real), soft_argmax(h_fake)
         coord = ((c_fake - c_real).abs().sum(-1) * w).sum() / den
-        return hm + self.coord_w * coord
+        self.last_hm = (self.hm_w * hm).detach()        # for logging
+        self.last_coord = (self.coord_w * coord).detach()
+        return self.hm_w * hm + self.coord_w * coord
 
 
 if __name__ == '__main__':

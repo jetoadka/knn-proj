@@ -1,3 +1,4 @@
+from html import parser
 import os
 
 import torch
@@ -48,7 +49,11 @@ class CUTModel(BaseModel):
 
         parser.add_argument('--lambda_LM', type=float, default=0.0, help='weight of the landmark loss (0 = off)')
         parser.add_argument('--lm_ckpt', type=str, default=None, help='fine-tuned FAN weights, e.g. fan_r2.pth')
-        parser.add_argument('--lm_coord_w', type=float, default=10.0, help='weight of the soft-argmax coordinate term')
+        parser.add_argument('--lm_coord_w', type=float, default=5.0, help='weight of the soft-argmax coordinate term')
+        parser.add_argument('--lm_hm_w', type=float, default=1500.0, help='weight of the heatmap term')
+        parser.add_argument('--lm_warmup_iters', type=int, default=0, help='linearly ramp the landmark loss over this many steps')
+
+        parser.add_argument('--lambda_E_con', type=float, default=0.5, help='weight for style encoder consistency loss')
 
         parser.set_defaults(pool_size=0)  # no image pooling
 
@@ -69,7 +74,7 @@ class CUTModel(BaseModel):
     def __init__(self, opt):
         BaseModel.__init__(self, opt)
 
-        self.loss_names = ['G_GAN', 'D_real', 'D_fake', 'D_mismatch', 'G', 'NCE', 'G_VGG', 'G_color', 'G_ID', 'G_style_rec', 'G_LM']
+        self.loss_names = ['G_GAN', 'D_real', 'D_fake', 'D_mismatch', 'G', 'NCE', 'G_VGG', 'G_color', 'G_ID', 'G_style_rec', 'G_LM', 'G_LM_hm', 'G_LM_coord', 'E_con', 'style_pos', 'style_neg']
         self.visual_names = ['real_A', 'fake_B', 'real_B']
         self.nce_layers = [int(i) for i in self.opt.nce_layers.split(',')]
 
@@ -100,13 +105,13 @@ class CUTModel(BaseModel):
         if self.isTrain:
             self.netD = networks.define_D(opt.output_nc * 2, opt.ndf, opt.netD, opt.n_layers_D, opt.normD, opt.init_type, opt.init_gain, opt.no_antialias, self.gpu_ids, opt)
 
-            self.criterionVGG = VGGLoss().to(self.device)
+            self.criterionVGG = VGGLoss(crop_size=None).to(self.device)
             self.criterionGAN = networks.GANLoss(opt.gan_mode).to(self.device)
             self.criterionNCE = []
             self.criterionID = IDLoss(self.device)
             if opt.lambda_LM > 0:
                 assert opt.lm_ckpt, '--lm_ckpt is required when --lambda_LM > 0'
-                self.criterionLM = LandmarkLoss(self.device, ckpt=opt.lm_ckpt, coord_w=opt.lm_coord_w)
+                self.criterionLM = LandmarkLoss(self.device, ckpt=opt.lm_ckpt, coord_w=opt.lm_coord_w, hm_w=opt.lm_hm_w)
             else:
                 self.criterionLM = None
 
@@ -146,6 +151,7 @@ class CUTModel(BaseModel):
     def optimize_parameters(self):
         # Generate fake_B
         self.forward()
+        self._it = getattr(self, '_it', 0) + 1
 
         # ========================================================
         # STYLE DISCOVERY: Train Style Discriminator
@@ -217,7 +223,9 @@ class CUTModel(BaseModel):
         if self.isTrain:
             self.patch_size = min(self.real_B.shape[2], self.real_B.shape[3]) // 2
             self.real_B_p1, self.real_B_p2 = _non_overlapping_patches(self.real_B, patch_size=self.patch_size)
-            self.style_code = F.normalize(self.netE(self.real_B_p2), dim=1)
+            n = self.real_B_p1.size(0)
+            z = F.normalize(self.netE(torch.cat([self.real_B_p1, self.real_B_p2], dim=0)), dim=1)
+            self.style_p1, self.style_code = z[:n], z[n:]   # both keep gradients
         else:
             self.style_code = F.normalize(self.netE(self.real_B), dim=1)
         
@@ -283,6 +291,19 @@ class CUTModel(BaseModel):
         else:
             self.loss_G_VGG = 0.0
 
+        # Train E: two patches of the same reference must give the same style code (InfoNCE, both directions)
+        if self.opt.lambda_E_con > 0 and self.style_p1.size(0) > 1:
+            logits = self.style_p1 @ self.style_code.t() / 0.1
+            labels = torch.arange(logits.size(0), device=logits.device)
+            self.loss_E_con = 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.t(), labels)) * self.opt.lambda_E_con
+            with torch.no_grad():
+                sim = logits * 0.1
+                n = sim.size(0)
+                self.loss_style_pos = sim.diag().mean()                                   # same image
+                self.loss_style_neg = (sim.sum() - sim.diag().sum()) / (n * (n - 1))      # different images
+        else:
+            self.loss_E_con = self.loss_style_pos = self.loss_style_neg = 0.0
+
         # Style reconstruction against a different patch of the same reference (no content copying)
         if self.opt.lambda_style_rec > 0.0:
             fake_patch, _ = _non_overlapping_patches(self.fake_B, patch_size=self.patch_size)
@@ -290,8 +311,7 @@ class CUTModel(BaseModel):
             style_fake = F.normalize(self.netE(fake_patch), dim=1)
             self.set_requires_grad(self.netE, True)
             if style_fake.size(0) > 1:
-                with torch.no_grad():
-                    style_pos = F.normalize(self.netE(self.real_B_p1), dim=1)
+                style_pos = self.style_p1.detach()
                 logits = style_fake @ style_pos.t() / 0.1
                 labels = torch.arange(style_fake.size(0), device=logits.device)
                 self.loss_G_style_rec = F.cross_entropy(logits, labels) * self.opt.lambda_style_rec
@@ -337,11 +357,15 @@ class CUTModel(BaseModel):
 
         # Landmark loss: keep facial structure (eyes, nose, mouth, pose) of real_A
         if self.criterionLM is not None:
-            self.loss_G_LM = self.criterionLM(self.real_A, self.fake_B) * self.opt.lambda_LM
+            lm_scale = min(1.0, getattr(self, '_it', 0) / self.opt.lm_warmup_iters) if self.opt.lm_warmup_iters > 0 else 1.0
+            s = self.opt.lambda_LM * lm_scale
+            self.loss_G_LM = self.criterionLM(self.real_A, self.fake_B) * s
+            self.loss_G_LM_hm = self.criterionLM.last_hm * s
+            self.loss_G_LM_coord = self.criterionLM.last_coord * s
         else:
-            self.loss_G_LM = 0.0
+            self.loss_G_LM = self.loss_G_LM_hm = self.loss_G_LM_coord = 0.0
 
-        self.loss_G = self.loss_G_GAN + loss_NCE_both + self.loss_G_VGG + self.loss_G_color + self.loss_G_ID + self.loss_G_style_rec + self.loss_G_LM
+        self.loss_G = self.loss_G_GAN + loss_NCE_both + self.loss_G_VGG + self.loss_G_color + self.loss_G_ID + self.loss_G_style_rec + self.loss_G_LM + self.loss_E_con
         return self.loss_G
 
 
